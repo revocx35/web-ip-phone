@@ -185,7 +185,9 @@ signed-in session when authentik wants a new login: `WebPhoneApp.authentikNeeded
 Tab against the public client `webiphone-android` (`data/AuthentikSignIn.kt`, redirect `<applicationId>:/authentik`).
 Requests then carry `Authorization: Bearer <authentik access token>` and the app's own bearer token in
 `X-App-Authorization`; the proxy puts the app token back into `Authorization` (docs/authentik.md), so the server is
-unchanged. Tokens are Keystore-encrypted; signing out revokes the refresh token.
+unchanged. Tokens are Keystore-encrypted; signing out revokes the refresh token. Refreshes go through
+`Authentik.tokenClient()` (no redirects, no OkHttp retries: a re-sent refresh would use a token authentik already
+rotated), and the authentik provider must not rotate refresh tokens on every refresh (docs/authentik.md, step 1).
 
 ### 9.1 Incoming calls on the lock screen (since 1.0.1)
 
@@ -259,11 +261,22 @@ CI (`.github/workflows/ci.yml`) runs all but the Android emulator and real-PBX l
 - **Server 1.2.0 (2026-10-20)**: Go 1.27.2 (go.mod + build image): govulncheck flagged GO-2026-6610..6617 (net/http,
   http2) in 1.27.1 and CI's `go` job had failed on every commit since.
 
-- **Unreleased (bug hunt 2026-11-01): throttles charge before the check.** Login, setup token, 2FA (login and
+- **1.2.1 (2026-12-27; server + Android): throttles charge before the check.** Login, setup token, 2FA (login and
   enable) and re-authentication used `Throttle.Wait` → check → `Fail`. Argon2 queues behind a two-slot
   semaphore, so a burst of parallel guesses (the API rate limiter allows 120 per IP) all passed `Wait` before
   the first `Fail` landed: ~120 guesses per lock window instead of 5. `Throttle.Begin` now checks and charges
   in one step and `Refund`/`Reset` take the charge back on success (`TestParallelLoginGuessesCannotRacePastTheThrottle`).
+
+- **Android 1.2.1 (2026-12-27): the app kept asking for the authentik sign-in.** Reported by the user ("it
+  constantly asks for authentik log in"). authentik's events showed *"Revoked refresh token was used"* for
+  `webiphone-android` every few days (12-13, 12-17, 12-21, ...), each 1-17 s after a successful refresh had rotated
+  that refresh token (the new one never used again): the provider had `refresh_token_threshold = days=30` (= the
+  validity), so authentik rotates the refresh token on every refresh (~10/day here), and when a refresh answer is
+  lost (network switch / doze; `PhoneClient.onNetworkChanged` reconnects at once) the app retries with the old,
+  revoked token, gets `invalid_grant` and drops the sign-in. Fix: the provider's threshold is now `days=7` (rotation
+  once in ~3 weeks; the app already keeps its refresh token when the answer has none), the token endpoint client
+  (`Authentik.tokenClient()`) no longer lets OkHttp re-send a refresh POST, docs/authentik.md tells owners to set the
+  threshold. Tests: `refreshIsNeverResentAfterALostAnswer`, `refreshWithoutANewRefreshTokenKeepsTheOldOne`.
 
 ## 13. Design decisions (and why)
 
@@ -367,3 +380,9 @@ the user's NPM Mobile app); per-PBX outbound caller ID rules; admin UI for live 
 - NPM drops its own `location /` when the advanced config defines one: the authentik snippet must repeat
   `include conf.d/include/proxy.conf;` and the websocket headers (docs/authentik.md).
 - `Api` follows redirects; the authentik network interceptor throws before OkHttp would follow the sign-in redirect.
+- authentik rotates the refresh token when `refresh_token_threshold` is `seconds=0` **or** the token has less than
+  the threshold left, so a threshold equal to the validity means "rotate every time" and a used old token is refused
+  as `invalid_grant` (event *suspicious_request* "Revoked refresh token was used"). A lost refresh answer is then
+  unrecoverable on the client. Keep the threshold well below the validity (`days=7` of 30) for the app's provider.
+- Diagnose sign-in loss in authentik's ORM: `Event.objects.filter(action="suspicious_request")` and the
+  provider's `RefreshToken` rows (`expires - validity` = when each was issued, `revoked`).

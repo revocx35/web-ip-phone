@@ -31,8 +31,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 
 sealed interface Session {
     data object SignedOut : Session
@@ -67,10 +65,7 @@ class WebPhoneApp : Application() {
         super.onCreate()
         prefs = Prefs(this)
         Notifications.createChannels(this)
-        authentik = Authentik(
-            KeystoreAuthentikStore(this),
-            OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).followRedirects(false).build(),
-        )
+        authentik = Authentik(KeystoreAuthentikStore(this), Authentik.tokenClient())
         authentik.onSignInRequired = { authentikNeeded.value = true }
         val url = prefs.serverUrl
         val token = prefs.token

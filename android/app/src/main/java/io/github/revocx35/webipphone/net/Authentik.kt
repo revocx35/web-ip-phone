@@ -276,6 +276,20 @@ class Authentik(
         private const val PROXY_COOKIE = "authentik_proxy_"
         private val random = SecureRandom()
 
+        /**
+         * The client for authentik's token endpoint ([tokenHttp]): no redirects and **no transparent retries**.
+         * authentik rotates the refresh token on a refresh, so OkHttp silently re-sending a refresh POST whose
+         * first attempt reached authentik (connection dropped before the answer, e.g. on a network switch) is
+         * certain to be refused as a reused, revoked token, which ends the sign-in.
+         */
+        fun tokenClient(connectTimeoutS: Long = 15, readTimeoutS: Long = 30): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(connectTimeoutS, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(readTimeoutS, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .build()
+
         private fun randomToken(bytes: Int): String = ByteArray(bytes).also { random.nextBytes(it) }.let(::b64url)
         private fun b64url(b: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(b)
 

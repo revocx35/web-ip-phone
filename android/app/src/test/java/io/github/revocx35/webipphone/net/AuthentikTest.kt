@@ -4,6 +4,7 @@ import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import mockwebserver3.SocketEffect
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
@@ -18,6 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
@@ -30,6 +32,10 @@ class AuthentikTest {
     private var challenge: String? = null
     private val seen = CopyOnWriteArrayList<RecordedRequest>()
     private var now = 1_000_000L
+    /** The next refresh is carried out (token rotated) but its answer never reaches the app. */
+    private var loseNextRefreshAnswer = false
+    /** When true, the refresh endpoint returns a new access token without rotating the refresh token. */
+    private var rotateRefreshToken = true
 
     private class MemStore : AuthentikTokenStore {
         var t: AuthentikTokens? = null
@@ -79,7 +85,7 @@ class AuthentikTest {
         site = server.url("/")
         store = MemStore()
         jar = MemJar()
-        ak = Authentik(store, OkHttpClient(), clock = { now })
+        ak = Authentik(store, Authentik.tokenClient(), clock = { now })
         client = OkHttpClient.Builder().cookieJar(jar).followRedirects(false)
             .addInterceptor(ak.interceptor).addNetworkInterceptor(ak.networkInterceptor).build()
     }
@@ -100,9 +106,22 @@ class AuthentikTest {
                 else { valid += "A1"; json("""{"access_token":"A1","refresh_token":"R1","expires_in":600,"token_type":"Bearer"}""") }
             }
             "refresh_token" -> {
-                val n = refresh.remove(form["refresh_token"]) ?: return json("""{"error":"invalid_grant"}""", 400)
+                val rt = form["refresh_token"]
+                val n = if (rotateRefreshToken) refresh.remove(rt) else refresh[rt]
+                if (n == null) return json("""{"error":"invalid_grant"}""", 400)
                 valid += "A$n"
-                json("""{"access_token":"A$n","refresh_token":"R$n","expires_in":600}""")
+                val body = if (rotateRefreshToken) {
+                    """{"access_token":"A$n","refresh_token":"R$n","expires_in":600}"""
+                } else {
+                    """{"access_token":"A$n","expires_in":600}"""
+                }
+                val answer = json(body)
+                if (loseNextRefreshAnswer) {
+                    loseNextRefreshAnswer = false
+                    answer.newBuilder().onResponseStart(SocketEffect.CloseSocket()).build()
+                } else {
+                    answer
+                }
             }
             else -> json("""{"error":"unsupported_grant_type"}""", 400)
         }
@@ -189,6 +208,46 @@ class AuthentikTest {
             assertNull(store.t)
             assertNull(ak.tokens())
         }
+    }
+
+    @Test
+    fun refreshIsNeverResentAfterALostAnswer() {
+        signIn()
+        loseNextRefreshAnswer = true
+        now += 600_000
+        try {
+            get("/api/a")
+            fail("expected IOException")
+        } catch (e: AuthentikRequiredException) {
+            fail("a resent refresh used the rotated refresh token: $e")
+        } catch (_: IOException) {
+        }
+        // OkHttp must not have re-sent the refresh on its own: authentik already rotated R1, so a second POST
+        // with R1 is refused (invalid_grant) and the sign-in is gone. One attempt: the app keeps its sign-in.
+        val refreshes = seen.count { it.url.encodedPath == "/application/o/token/" && it.body!!.utf8().contains("grant_type=refresh_token") }
+        assertEquals(1, refreshes)
+        assertEquals("R1", store.t?.refreshToken)
+    }
+
+    @Test
+    fun refreshWithoutANewRefreshTokenKeepsTheOldOne() {
+        rotateRefreshToken = false
+        signIn()
+        now += 590_000
+        assertEquals(200, get("/api/a"))
+        assertEquals("A2", store.t?.accessToken)
+        assertEquals("R1", store.t?.refreshToken)
+        // A second refresh still uses R1 cleanly.
+        now += 590_000
+        assertEquals(200, get("/api/b"))
+        assertEquals("R1", store.t?.refreshToken)
+    }
+
+    @Test
+    fun tokenClientDoesNotRetryOrFollowRedirects() {
+        val c = Authentik.tokenClient()
+        assertFalse(c.retryOnConnectionFailure)
+        assertFalse(c.followRedirects)
     }
 
     @Test

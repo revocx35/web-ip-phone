@@ -23,6 +23,10 @@ keeps working in the background.
 - The access token is refreshed a minute before it expires, and once more if the proxy still asks for a sign-in
   (revoked early). If authentik refuses the refresh token (expired or revoked), the app forgets the sign-in and
   shows the sign-in screen again (the phone cannot ring until then).
+- A refresh is sent once and never re-sent automatically (from 1.2.1): when authentik rotates the refresh token, a
+  re-sent request carries the old, now revoked token and authentik refuses it ("Revoked refresh token was used").
+  Set the provider's *Refresh Token threshold* (setup step 1) so authentik does not rotate on every refresh;
+  otherwise any refresh whose answer is lost (network switch, the phone dozing) ends the sign-in.
 - The outpost's own session cookie is kept out of the app's cookie jar, so every request is checked with the
   token and revoking the app's tokens in authentik takes effect within minutes.
 - Changing or forgetting the server (or signing out) revokes the refresh token at authentik.
@@ -33,8 +37,12 @@ keeps working in the background.
    client type *Public*, client ID `webiphone-android` (the app's default; editable under *authentik client ID…*),
    grant types *authorization code* + *refresh token*, redirect URI (regex)
    `^io\.github\.revocx35\.webipphone(\.debug)?:/authentik$`, scopes `openid`, `profile`, `offline_access`, a signing key (RS256),
-   e.g. access token 10 minutes and refresh token 30 days. Create an application for it and bind the users/groups
-   that may use the app.
+   e.g. access token 10 minutes and refresh token 30 days. Set **Refresh Token threshold** clearly below the refresh
+   token validity, e.g. `days=7`: authentik then issues a new refresh token only when the old one has less than a week
+   left. With `seconds=0` or a threshold equal to the validity (`days=30`) it rotates the refresh token on **every**
+   refresh (every ~10 minutes while the app is used), and the first refresh answer lost on a flaky mobile link
+   leaves the app with a revoked token: you are asked to sign in again every few days. Create an application for
+   it and bind the users/groups that may use the app.
 2. **authentik: a proxy provider for the site.** Proxy provider in *Forward auth (single application)* mode with
    the external host `https://phone.example.com`, *Intercept header auth* on, add it to the embedded outpost, and
    bind the same users/groups to its application.
